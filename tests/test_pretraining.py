@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
@@ -68,7 +69,11 @@ class PretrainingTests(unittest.TestCase):
                 )
                 np.testing.assert_array_equal(cells.centers, expected_cells.centers)
                 rng = np.random.default_rng(validation_seed)
-                losses, errors = [], []
+                losses, errors, cue_errors = [], [], []
+                positions = (
+                    np.indices(config.grid_shape).reshape(dimensions, -1).T
+                    * config.step_size
+                )
                 for _ in range(config.validation_batches):
                     batch = generate_batch(
                         grid_shape=config.grid_shape,
@@ -83,12 +88,56 @@ class PretrainingTests(unittest.TestCase):
                     moves = torch.from_numpy(batch["displacements"])
                     with torch.no_grad():
                         _, prediction = model(cue, moves)
+                        cue_prediction = model.predict_place_cells(
+                            model.initial_state(cue)
+                        )
                     probabilities = prediction.numpy()
-                    decoded = probabilities @ cells.centers
+                    decoded = cells.decode(probabilities, positions)
                     errors.append(np.linalg.norm(decoded - batch["positions"], axis=-1))
                     losses.append(-(batch["targets"] * np.log(probabilities)).sum(-1))
+                    starts = batch["positions"][:, 0] - batch["displacements"][:, 0]
+                    cue_decoded = cells.decode(cue_prediction.numpy(), positions)
+                    cue_errors.append(np.linalg.norm(cue_decoded - starts, axis=-1))
 
                 self.assertAlmostEqual(metrics["validation_loss"], np.mean(losses), 5)
                 self.assertAlmostEqual(
                     metrics["mean_position_error"], np.mean(errors), 5
                 )
+                self.assertAlmostEqual(
+                    metrics["final_position_error"],
+                    np.array(errors)[:, :, -1].mean(),
+                    5,
+                )
+                self.assertAlmostEqual(
+                    metrics["cue_position_error"], np.mean(cue_errors), 5
+                )
+                self.assertEqual(metrics["position_decoder"], "candidate_kl")
+                self.assertIsInstance(model.recurrent, torch.nn.GRU)
+
+    def test_legacy_rnn_checkpoint_preserves_predictions(self):
+        config = PretrainingConfig(
+            grid_shape=(3, 3), n_cells=3, hidden_size=5, recurrent_type="rnn"
+        )
+        model = config.build_model()
+        cells = PlaceCells(centers=[[0, 0], [0.9, 0.1], [0.1, 0.9]], sigma=1)
+        cue = torch.from_numpy(cells.encode([[0, 0]]))
+        moves = torch.tensor([[[1.0, 0.0], [0.0, 0.0], [0.0, 1.0]]])
+        with torch.no_grad():
+            expected = model(cue, moves)
+        settings = asdict(config)
+        del settings["recurrent_type"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "legacy.pt"
+            torch.save(
+                {
+                    "config": settings,
+                    "model_state": model.state_dict(),
+                    "centers": torch.from_numpy(cells.centers.copy()),
+                },
+                path,
+            )
+            loaded, population, loaded_config = load_checkpoint(path)
+            self.assertEqual(loaded_config.recurrent_type, "rnn")
+            np.testing.assert_array_equal(population.centers, cells.centers)
+            with torch.no_grad():
+                torch.testing.assert_close(loaded(cue, moves), expected)

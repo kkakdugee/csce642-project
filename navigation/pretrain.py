@@ -29,6 +29,7 @@ class PretrainingConfig:
     validation_batches: int = 16
     learning_rate: float = 0.003
     seed: int = 0
+    recurrent_type: str = "gru"
 
     def build_model(self) -> PositionNetwork:
         # Seed weight initialization independently of the caller's CPU RNG.
@@ -38,6 +39,7 @@ class PretrainingConfig:
                 dimensions=len(self.grid_shape),
                 n_cells=self.n_cells,
                 hidden_size=self.hidden_size,
+                recurrent_type=self.recurrent_type,
             )
 
     def batch(self, cells: PlaceCells, rng: np.random.Generator, *, positions=False):
@@ -70,23 +72,32 @@ def _loss_and_log_probs(model, batch, *, include_cue):
 
 @torch.no_grad()
 def _validate(model, config, cells, rng):
-    """Score post-move predictions against soft targets and true room coordinates."""
+    """Score predictions and decode them onto the room's reachable grid."""
     model.eval()
-    total_loss = 0.0
-    total_error = 0.0
+    positions = np.indices(config.grid_shape).reshape(len(config.grid_shape), -1).T
+    positions = positions * config.step_size
+    totals = {
+        "validation_loss": 0.0,
+        "mean_position_error": 0.0,
+        "final_position_error": 0.0,
+        "cue_position_error": 0.0,
+    }
     for _ in range(config.validation_batches):
         batch = config.batch(cells, rng, positions=True)
         loss, log_probs = _loss_and_log_probs(model, batch, include_cue=False)
-        # Decode a position as the probability-weighted mean of the fixed centers.
-        decoded = log_probs.exp().numpy() @ cells.centers
+        decoded = cells.decode(log_probs.exp().numpy(), positions)
         errors = np.linalg.norm(decoded - batch["positions"], axis=-1)
-        total_loss += loss.item()
-        total_error += float(errors.mean())
+        cue = torch.from_numpy(batch["initial_code"])
+        cue_prediction = model.predict_place_cells(model.initial_state(cue))
+        cue_decoded = cells.decode(cue_prediction.numpy(), positions)
+        starts = batch["positions"][:, 0] - batch["displacements"][:, 0]
+        cue_errors = np.linalg.norm(cue_decoded - starts, axis=-1)
+        totals["validation_loss"] += loss.item()
+        totals["mean_position_error"] += float(errors.mean())
+        totals["final_position_error"] += float(errors[:, -1].mean())
+        totals["cue_position_error"] += float(cue_errors.mean())
 
-    return (
-        total_loss / config.validation_batches,
-        total_error / config.validation_batches,
-    )
+    return {key: value / config.validation_batches for key, value in totals.items()}
 
 
 def _save_checkpoint(path, payload):
@@ -105,7 +116,8 @@ def _save_checkpoint(path, payload):
 def load_checkpoint(path: Path):
     """Restore the CPU model in eval mode, its place-cell population and run config."""
     saved = torch.load(path, map_location="cpu", weights_only=True)
-    config = PretrainingConfig(**saved["config"])
+    # Checkpoints saved before recurrent_type was recorded used a plain RNN.
+    config = PretrainingConfig(**{"recurrent_type": "rnn", **saved["config"]})
     model = config.build_model()
     model.load_state_dict(saved["model_state"])
     cells = PlaceCells(centers=saved["centers"].numpy(), sigma=config.sigma)
@@ -140,15 +152,15 @@ def pretrain(config: PretrainingConfig, path: Path) -> dict:
         optimizer.step()
 
     trained = perf_counter()
-    loss, error = _validate(model, config, cells, validation_rng)
-    if not (math.isfinite(loss) and math.isfinite(error)):
+    validation = _validate(model, config, cells, validation_rng)
+    if not all(math.isfinite(value) for value in validation.values()):
         raise FloatingPointError("Non-finite validation result.")
 
     steps_per_batch = config.batch_size * config.sequence_length
     metrics = {
         "dimensions": len(config.grid_shape),
-        "validation_loss": loss,
-        "mean_position_error": error,
+        **validation,
+        "position_decoder": "candidate_kl",
         "train_steps": config.train_batches * steps_per_batch,
         "validation_steps": config.validation_batches * steps_per_batch,
         "training_seconds": trained - started,
@@ -181,6 +193,7 @@ def main():
     parser.add_argument("--n-cells", type=int)
     parser.add_argument("--sigma", type=float)
     parser.add_argument("--hidden-size", type=int)
+    parser.add_argument("--recurrent-type", choices=("rnn", "gru"))
     parser.add_argument("--batch-size", type=int)
     parser.add_argument("--sequence-length", type=int)
     parser.add_argument("--train-batches", type=int)

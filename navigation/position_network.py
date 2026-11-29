@@ -4,17 +4,27 @@ from torch import Tensor, nn
 
 
 class PositionNetwork(nn.Module):
-    """A single-layer RNN. The caller holds the recurrent state for each episode."""
+    """A single-layer tracker. The caller holds recurrent state for each episode."""
 
-    def __init__(self, *, dimensions: int, n_cells: int, hidden_size: int):
+    def __init__(
+        self,
+        *,
+        dimensions: int,
+        n_cells: int,
+        hidden_size: int,
+        recurrent_type: str = "gru",
+    ):
         super().__init__()
         if dimensions not in (2, 3):
             raise ValueError("dimensions must be 2 or 3.")
         if n_cells < 1 or hidden_size < 1:
             raise ValueError("n_cells and hidden_size must be positive.")
+        if recurrent_type not in ("rnn", "gru"):
+            raise ValueError("recurrent_type must be 'rnn' or 'gru'.")
 
         self.cue_encoder = nn.Linear(n_cells, hidden_size)
-        self.recurrent = nn.RNN(dimensions, hidden_size, batch_first=True)
+        recurrent = nn.GRU if recurrent_type == "gru" else nn.RNN
+        self.recurrent = recurrent(dimensions, hidden_size, batch_first=True)
         self.readout = nn.Linear(hidden_size, n_cells)
 
     def initial_state(self, initial_code: Tensor) -> Tensor:

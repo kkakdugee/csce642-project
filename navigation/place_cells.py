@@ -92,3 +92,36 @@ class PlaceCells:
         total_activity = activity.sum(axis=-1, keepdims=True)
         activity /= total_activity
         return activity.astype(np.float32)
+
+    def decode(self, activity: ArrayLike, positions: ArrayLike) -> NDArray[np.float64]:
+        """Choose positions minimizing KL(activity || candidate place-cell code).
+
+        This decoder is for evaluation and visualization, never policy inputs.
+        Candidates have shape (n_positions, dimensions); activity has shape
+        (..., n_cells), with finite nonnegative values and positive mass.
+        """
+        positions = np.asarray(positions, dtype=np.float64)
+        if positions.ndim != 2 or positions.shape[0] == 0:
+            raise ValueError("positions must be a nonempty 2D candidate array.")
+        candidate_activity = self.encode(positions).astype(np.float64)
+        log_candidates = np.log(
+            np.maximum(candidate_activity, np.finfo(np.float64).tiny)
+        )
+
+        activity = np.asarray(activity, dtype=np.float64)
+        if activity.ndim < 1 or activity.shape[-1] != self.centers.shape[0]:
+            raise ValueError("activity must have one value per place cell.")
+        if not np.all(np.isfinite(activity)) or np.any(activity < 0):
+            raise ValueError("activity must be finite and nonnegative.")
+        if np.any(np.all(activity == 0, axis=-1)):
+            raise ValueError("activity must have positive mass in every vector.")
+
+        vectors = activity.reshape(-1, self.centers.shape[0])
+        decoded = np.empty((len(vectors), positions.shape[1]), dtype=np.float64)
+        for start in range(0, len(vectors), 512):
+            batch = vectors[start : start + 512]
+            # Positive scaling preserves the best candidate and avoids overflow.
+            batch = batch / batch.max(axis=-1, keepdims=True)
+            scores = batch @ log_candidates.T
+            decoded[start : start + 512] = positions[scores.argmax(axis=-1)]
+        return decoded.reshape(*activity.shape[:-1], positions.shape[1])

@@ -1,66 +1,63 @@
-# csce-642-final-project
+# 2D and 3D Navigation
 
-This project studies how a recurrent network tracks position from movement in
-2D and 3D navigation tasks.
+This project compares three navigation agents in 2D and 3D. Two use learned
+position representations; the RL-only baseline learns from cues and movement.
 
 ## Setup
 
-With Python 3.11 or newer, run `python -m venv .venv`. Activate it with
-`.venv\Scripts\Activate.ps1` in PowerShell or `source .venv/bin/activate`
-on macOS or Linux. Then run `python -m pip install -e .`.
+Use Python 3.11 or newer. Create an environment with `python -m venv .venv`,
+then activate it:
 
-## Usage
+- PowerShell: `.venv\Scripts\Activate.ps1`
+- macOS/Linux: `source .venv/bin/activate`
 
-```python
-from navigation.envs.room import RoomEnv
+Install the project with `python -m pip install -e .`.
 
-env = RoomEnv(grid_shape=(11, 11))
-env.reset(seed=0)
-observation, reward, terminated, truncated, info = env.step(0)  # Move along +x.
-env.close()
-```
-
-The [position network](navigation/position_network.py) takes a starting cue
-and a sequence of displacements and predicts place-cell activity at each step.
-
-## Position-network pretraining
+## Pretrain the position networks
 
 ```sh
 python -m navigation.pretrain --grid-shape 25 25 --step-size "0.166666666666667" --n-cells 64 --sequence-length 100 --train-batches 30000 --output runs/position-2d-gru-30k.pt
 python -m navigation.pretrain --grid-shape 25 25 25 --step-size "0.166666666666667" --n-cells 64 --sequence-length 100 --train-batches 30000 --output runs/position-3d-gru-30k.pt
 ```
 
-Each CPU run trains a GRU on the starting cue and subsequent moves. These
-commands use 64 place cells, 100-step walks and 30,000 batches in both dimensions.
-The quoted step size matches the saved checkpoints and avoids shell rounding.
-Validation reports held-out cross-entropy, mean position error, final-step
-error, and cue-only error. The decoder selects the reachable grid position
-whose place-cell code minimizes KL(predicted activity || candidate code).
-It is used to evaluate and display position. Policies receive the learned
-activity directly through the observation wrapper.
-Use `--help` for settings. `navigation.pretrain.load_checkpoint(path)` returns
-the trained model, place-cell population, and configuration. Checkpoints record
-their recurrent type; older checkpoints without that field load as plain RNNs.
-The `position_decoder` metric identifies the new decoding rule. Earlier
-checkpoints recorded errors using the probability-weighted cell centers.
+These commands train separate 2D and 3D GRUs, report validation loss and position
+error, and save reusable checkpoints. Keep the quoted step size to match the
+existing checkpoints. Use `--help` for other settings.
 
-## Live navigation simulator
+## Train a navigation policy
+
+```sh
+python -m navigation.train_policy --checkpoint runs/position-2d-gru-30k.pt --agent internal --steps 2048 --seed 0 --output runs/policy-2d-internal-smoke
+```
+
+Choose `internal`, `predicted`, or `rl_only`. Use the 3D tracker checkpoint for
+3D training. The example is a short integration check, not a learning comparison.
+Shared CPU settings are in [NavigationConfig](navigation/train_policy.py).
+
+Observations and rewards stay unnormalized, and tracker weights stay frozen.
+Learning-speed differences may reflect input scale as well as representation.
+
+Use a fresh output directory. The final policy is `policy.zip`; `--save-every`
+controls periodic saves. PPO rounds the requested `--steps` up to whole rollouts.
+
+The archive stores environment arguments in `model.navigation`, including the
+tracker path. Keep that tracker file. Reload with `RecurrentPPO.load`, and pass
+`state` and `episode_start` when predicting; see the
+[RecurrentPPO API](https://sb3-contrib.readthedocs.io/en/master/modules/ppo_recurrent.html).
+
+## Open the simulator
 
 ```sh
 python -m navigation.visualize runs/position-2d-gru-30k.pt
 ```
 
-The simulator opens paused with just the start location recorded. Press
-**Play random walk** or **Space** to watch the maps form as the agent moves, and
-use the arrows to steer. For 3D, open `runs/position-3d-gru-30k.pt`, drag to
-rotate the room, and use **Page Up/Down** to move along z. Ctrl+C in the
-terminal stops the server.
+Use the 3D checkpoint to open a 3D room.
 
-Choose a place cell or recurrent unit to inspect its field and spatial
-autocorrelogram, as in [spatial-codes](https://github.com/kkakdugee/spatial-codes).
-Changing the selected unit shows another unit's responses from the same walk.
-Repeated visits update the average activity at a location in **Measured**. **Target** shows
-the known target place field. **New episode** keeps the measured maps.
-**Clear maps** pauses and restarts them at the current location.
-Gray marks unvisited locations or undefined correlations. In 3D the maps
-follow the current z slice.
+- **Space** plays or pauses; **arrow keys** move.
+- In 3D, drag to rotate and use **Page Up/Down** to change height.
+- **Measured** shows recorded activity; **Target** shows expected place-cell activity.
+- **New episode** keeps measurements; **Clear maps** restarts them.
+- **Ctrl+C** in the terminal stops the server.
+
+Gray bins have no measurements or an undefined correlation. The 3D maps show
+the current height slice. Map reference: [spatial-codes](https://github.com/kkakdugee/spatial-codes).

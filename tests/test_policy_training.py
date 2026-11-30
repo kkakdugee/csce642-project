@@ -1,12 +1,15 @@
+import json
 import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import Mock, call, patch
 
 import numpy as np
 import torch
 from sb3_contrib import RecurrentPPO
 
+from navigation.evaluate_policy import evaluate_archive, evaluate_episodes, evaluate_run
 from navigation.observations import AGENTS, make_agent_env
 from navigation.pretrain import PretrainingConfig, load_checkpoint, pretrain
 from navigation.train_policy import NavigationConfig, train
@@ -25,6 +28,8 @@ class PolicyTrainingTests(unittest.TestCase):
             n_epochs=1,
             lstm_hidden_size=8,
             max_episode_steps=2,
+            holdout_seed=17,
+            holdout_count=4,
         )
         torch.set_num_threads(cls.config.torch_threads)
         cls.checkpoints = {}
@@ -167,6 +172,119 @@ class PolicyTrainingTests(unittest.TestCase):
             np.testing.assert_array_equal(terminal["goal"], initial["goal"][index])
             np.testing.assert_array_equal(terminal["displacement"], [0.5, 0])
 
+    def test_evaluation_scores_endings_and_resets_memory(self):
+        env = make_agent_env(self.checkpoints[2], "rl_only", max_episode_steps=2)
+        self.addCleanup(env.close)
+        tasks = [((0, 0), (distance, 0)) for distance in (1, 2, 3)]
+        calls = []
+
+        def predict(observation, *, state, episode_start, deterministic):
+            calls.append((state, bool(episode_start[0]), deterministic))
+            return 0, len(calls)
+
+        model = Mock()
+        model.predict.side_effect = predict
+        with patch.object(env, "reset", wraps=env.reset) as reset:
+            result = evaluate_episodes(model, env, tasks, seed=11)
+        self.assertEqual(
+            reset.call_args_list,
+            [
+                call(options={"start_cell": start, "goal_cell": goal})
+                for start, goal in tasks
+            ],
+        )
+        self.assertEqual(
+            calls,
+            [
+                (None, True, False),
+                (None, True, False),
+                (2, False, False),
+                (None, True, False),
+                (4, False, False),
+            ],
+        )
+        self.assertEqual(
+            result["episodes"],
+            [
+                {"success": True, "steps": 1},
+                {"success": True, "steps": 2},
+                {"success": False, "steps": 2},
+            ],
+        )
+        self.assertEqual(result["success_rate"], 2 / 3)
+        self.assertEqual(result["mean_steps"], 5 / 3)
+        with self.assertRaises(ValueError):
+            evaluate_episodes(model, env, [], seed=11)
+
+    def test_evaluation_repeats_and_preserves_weights_in_all_conditions(self):
+        for dimensions, checkpoint in self.checkpoints.items():
+            for agent in AGENTS:
+                with self.subTest(dimensions=dimensions, agent=agent):
+                    model = self.config.build_model(checkpoint, agent)
+                    self.addCleanup(model.get_env().close)
+                    env = make_agent_env(**model.navigation)
+                    self.addCleanup(env.close)
+                    modules = [model.policy]
+                    if env.model is not None:
+                        modules.append(env.model)
+                    before = [
+                        {
+                            name: value.clone()
+                            for name, value in module.state_dict().items()
+                        }
+                        for module in modules
+                    ]
+                    tasks = env.unwrapped.task_pairs(2)
+                    first = evaluate_episodes(model, env, tasks, seed=23)
+                    second = evaluate_episodes(model, env, tasks, seed=23)
+                    self.assertEqual(first, second)
+                    for module, saved in zip(modules, before, strict=True):
+                        for name, value in module.state_dict().items():
+                            torch.testing.assert_close(
+                                value, saved[name], rtol=0, atol=0
+                            )
+
+                    path = self.directory / f"evaluate-{dimensions}d-{agent}.zip"
+                    model.save(path)
+                    archive_bytes = path.read_bytes()
+                    settings, row = evaluate_archive(
+                        path, split="held_out", count=2, seed=23
+                    )
+                    self.assertEqual(row["episodes"], first["episodes"])
+                    self.assertEqual(settings["grid_shape"], [4] * dimensions)
+                    self.assertEqual(
+                        settings["holdout_count"], self.config.holdout_count
+                    )
+                    self.assertEqual(settings["holdout_seed"], self.config.holdout_seed)
+                    self.assertEqual(path.read_bytes(), archive_bytes)
+
+    def test_evaluation_requires_recorded_holdout_and_matching_run_settings(self):
+        run = self.directory / "evaluation-refusals"
+        run.mkdir()
+        model = self.config.build_model(self.checkpoints[2], "internal")
+        self.addCleanup(model.get_env().close)
+        model.save(run / "policy.zip")
+        for split, count in (("held_out", 0), ("held_out", 5), ("unknown", 1)):
+            with self.subTest(split=split, count=count), self.assertRaises(ValueError):
+                evaluate_archive(run / "policy.zip", split=split, count=count, seed=0)
+
+        model.navigation["max_episode_steps"] = 3
+        model.save(run / "policy_8_steps.zip")
+        output = run / "results.json"
+        with self.assertRaisesRegex(ValueError, "different training/environment"):
+            evaluate_run(run, output, split="held_out", count=1, seed=0)
+        self.assertFalse(output.exists())
+
+        del model.navigation["holdout_seed"]
+        del model.navigation["holdout_count"]
+        legacy = self.directory / "legacy.zip"
+        model.save(legacy)
+        with self.assertRaisesRegex(ValueError, "no training holdout"):
+            evaluate_archive(legacy, split="held_out", count=1, seed=0)
+        settings, row = evaluate_archive(legacy, split="development", count=1, seed=0)
+        self.assertEqual(settings["holdout_count"], 0)
+        self.assertEqual(len(row["episodes"]), 1)
+
     def test_train_saves_transition_intervals_and_reconstructable_metadata(self):
         output = self.directory / "entrypoint"
         checkpoint = self.checkpoints[2]
@@ -203,6 +321,8 @@ class PolicyTrainingTests(unittest.TestCase):
                 "max_episode_steps": self.config.max_episode_steps,
                 "goal_reward": self.config.goal_reward,
                 "step_penalty": self.config.step_penalty,
+                "holdout_seed": self.config.holdout_seed,
+                "holdout_count": self.config.holdout_count,
             },
         )
         restored_env = make_agent_env(**final.navigation)
@@ -223,6 +343,27 @@ class PolicyTrainingTests(unittest.TestCase):
                 config=self.config,
             )
         self.assertEqual((output / "policy.zip").read_bytes(), saved_policy)
+
+        evaluation_path = output / "evaluation.json"
+        evaluation = evaluate_run(
+            output, evaluation_path, split="held_out", count=2, seed=5
+        )
+        self.assertEqual(
+            [
+                (row["num_timesteps"], row["_n_updates"])
+                for row in evaluation["checkpoints"]
+            ],
+            [(4, 0), (8, 0), (12, 1), (16, 1), (16, 2)],
+        )
+        self.assertEqual(json.loads(evaluation_path.read_text()), evaluation)
+        repeated = evaluate_run(
+            output, output / "repeat.json", split="held_out", count=2, seed=5
+        )
+        self.assertEqual(repeated, evaluation)
+        saved_results = evaluation_path.read_bytes()
+        with self.assertRaises(FileExistsError):
+            evaluate_run(output, evaluation_path, split="held_out", count=2, seed=5)
+        self.assertEqual(evaluation_path.read_bytes(), saved_results)
 
 
 if __name__ == "__main__":

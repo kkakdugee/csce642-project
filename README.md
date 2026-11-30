@@ -34,6 +34,10 @@ Choose `internal`, `predicted`, or `rl_only`. Use the 3D tracker checkpoint for
 3D training. The example is a short integration check, not a learning comparison.
 Shared CPU settings are in [NavigationConfig](navigation/train_policy.py).
 
+Before comparison training, choose one `--holdout-count` and `--holdout-seed`
+for all runs. Training excludes those start–goal pairs and saves the split
+settings in each archive. The default count of zero is for development only.
+
 Observations and rewards stay unnormalized, and tracker weights stay frozen.
 Learning-speed differences may reflect input scale as well as representation.
 
@@ -44,6 +48,26 @@ The archive stores environment arguments in `model.navigation`, including the
 tracker path. Keep that tracker file. Reload with `RecurrentPPO.load`, and pass
 `state` and `episode_start` when predicting; see the
 [RecurrentPPO API](https://sb3-contrib.readthedocs.io/en/master/modules/ppo_recurrent.html).
+
+## Evaluate policies
+
+```sh
+python -m navigation.evaluate_policy runs/policy-2d-internal-smoke --split development --episodes 4 --seed 0
+```
+
+Use `--split held_out` for policies trained with reserved pairs. It uses the saved
+split settings; `--episodes` cannot exceed the reserved count. Development tasks
+follow the reserved pairs and are separate from them. Keep held-out results out
+of settings selection.
+
+The command evaluates every periodic and final archive with sampled actions and
+the same action seed. It writes success rate, mean steps across all episodes,
+and episode outcomes to `evaluation-<split>.json`. Failures count at the step
+limit. Existing results are protected; use `--output` for another file.
+
+Each row keeps its archive name, step count and update count. Match both counts
+when comparing agents: periodic and final saves can share a step count but have
+different completed updates.
 
 ## Open the simulator
 

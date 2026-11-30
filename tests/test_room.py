@@ -184,6 +184,95 @@ class RoomEnvTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     env.reset(seed=7, options={option: [1, 1]})
 
+    def test_task_pairs_have_a_pinned_unique_valid_prefix(self):
+        env = RoomEnv(
+            grid_shape=(3, 3),
+            step_size=0.5,
+            goal_radius=0.5,
+            holdout_seed=np.int64(7),
+        )
+        expected = [
+            ((1, 2), (2, 0)),
+            ((0, 0), (0, 2)),
+            ((2, 0), (1, 2)),
+            ((2, 1), (1, 2)),
+            ((2, 1), (0, 0)),
+            ((1, 0), (0, 1)),
+        ]
+        self.assertEqual(env.task_pairs(0), [])
+        self.assertEqual(env.task_pairs(np.int64(6)), expected)
+        self.assertEqual(env.task_pairs(3), expected[:3])
+        pairs = env.task_pairs(20)
+        self.assertEqual(pairs[:6], expected)
+        self.assertEqual(len(set(pairs)), 20)
+        for start, goal in pairs:
+            with self.subTest(start=start, goal=goal):
+                _, info = env.reset(options={"start_cell": start, "goal_cell": goal})
+                self.assertFalse(info["is_success"])
+                self.assertGreater(
+                    np.linalg.norm(info["position"] - info["goal"]), env.goal_radius
+                )
+
+    def test_task_generation_does_not_advance_episode_rng(self):
+        first = RoomEnv(grid_shape=(3, 3), holdout_seed=7)
+        second = RoomEnv(grid_shape=(3, 3), holdout_seed=0, holdout_count=0)
+        for seed in (91, None, None):
+            first.task_pairs(12)
+            _, left = first.reset(seed=seed)
+            _, right = second.reset(seed=seed)
+            np.testing.assert_array_equal(left["position"], right["position"])
+            np.testing.assert_array_equal(left["goal"], right["goal"])
+
+    def test_sampling_excludes_reserved_pairs_in_both_dimensions(self):
+        for dimensions in (2, 3):
+            env = RoomEnv(
+                grid_shape=(2,) * dimensions,
+                step_size=0.5,
+                holdout_seed=7,
+                holdout_count=np.int64(3),
+            )
+            reserved = set(env.task_pairs(3))
+            start, goal = env.task_pairs(1)[0]
+            options_to_check = ({}, {"start_cell": start}, {"goal_cell": goal})
+            for options in options_to_check:
+                with self.subTest(dimensions=dimensions, options=options):
+                    for seed in range(32):
+                        _, info = env.reset(seed=seed, options=options)
+                        pair = (
+                            tuple(info["position"] / env.step_size),
+                            tuple(info["goal"] / env.step_size),
+                        )
+                        self.assertNotIn(pair, reserved)
+            _, info = env.reset(options={"start_cell": start, "goal_cell": goal})
+            np.testing.assert_array_equal(info["position"], np.array(start) * 0.5)
+            np.testing.assert_array_equal(info["goal"], np.array(goal) * 0.5)
+
+    def test_task_generation_and_partial_sampling_fail_on_exhaustion(self):
+        # Only the four directed diagonal pairs lie outside this radius.
+        env = RoomEnv(grid_shape=(2, 2), goal_radius=1.1, holdout_count=3)
+        self.assertEqual(len(env.task_pairs(4)), 4)
+        with self.assertRaisesRegex(ValueError, "sampling limit"):
+            env.task_pairs(5)
+        with self.assertRaisesRegex(ValueError, "distinct-cell pairs"):
+            env.task_pairs(13)
+        with self.assertRaises(ValueError):
+            RoomEnv(grid_shape=(2, 2), goal_radius=1.1, holdout_count=4)
+        with self.assertRaises(ValueError):
+            RoomEnv(grid_shape=(2, 2), holdout_count=12)
+        start, goal = env.task_pairs(1)[0]
+        for options in ({"start_cell": start}, {"goal_cell": goal}):
+            with self.subTest(options=options):
+                with self.assertRaisesRegex(ValueError, "allowed start/goal"):
+                    env.reset(seed=7, options=options)
+        env.reset(options={"start_cell": start, "goal_cell": goal})
+
+    def test_task_generation_rejects_invalid_counts(self):
+        env = RoomEnv()
+        for count in (-1, 1.5, True, np.bool_(False)):
+            with self.subTest(count=count):
+                with self.assertRaises((ValueError, TypeError)):
+                    env.task_pairs(count)
+
     def test_inputs_and_returned_arrays_cannot_mutate_simulator_state(self):
         env = RoomEnv(grid_shape=(5, 5))
         start = np.array([0, 0], dtype=np.int64)
@@ -225,6 +314,14 @@ class RoomEnvTests(unittest.TestCase):
             {"max_episode_steps": 0},
             {"max_episode_steps": 1.5},
             {"max_episode_steps": True},
+            {"holdout_seed": -1},
+            {"holdout_seed": 1.5},
+            {"holdout_seed": True},
+            {"holdout_seed": np.bool_(False)},
+            {"holdout_count": -1},
+            {"holdout_count": 1.5},
+            {"holdout_count": True},
+            {"holdout_count": np.bool_(False)},
         )
         for arguments in invalid:
             with self.subTest(arguments=arguments):

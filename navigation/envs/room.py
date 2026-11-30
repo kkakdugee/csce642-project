@@ -5,6 +5,7 @@ builds policy inputs from those measurements and the reset cues. Coordinates
 in ``info`` are privileged: they support cue encoding, targets and evaluation.
 """
 
+import math
 import operator
 
 import gymnasium as gym
@@ -36,6 +37,8 @@ class RoomEnv(gym.Env):
         max_episode_steps: int = 100,
         goal_reward: float = 1.0,
         step_penalty: float = 0.01,
+        holdout_seed: int = 0,
+        holdout_count: int = 0,
     ):
         super().__init__()
         # The grid determines valid cell indices and the number of action axes.
@@ -80,6 +83,12 @@ class RoomEnv(gym.Env):
         self.goal_radius = float(goal_radius)
         self.goal_reward = float(goal_reward)
         self.step_penalty = float(step_penalty)
+        self.holdout_seed = holdout_seed
+        self.holdout_count = holdout_count
+        self._held_out_tasks = set(self.task_pairs(holdout_count))
+        if holdout_count:
+            # Require at least one valid pair to remain available for training.
+            self.task_pairs(holdout_count + 1)
 
         self.action_space = spaces.Discrete(2 * dimensions)
         # One extra previous-action value marks reset, before any action exists.
@@ -97,6 +106,8 @@ class RoomEnv(gym.Env):
         Reset is the cue/setup boundary. It consumes no movement, reward or
         navigation steps. AgentObservation encodes and stores the goal first,
         then initialize its tracker from the returned starting position.
+        Supplying both cells permits reserved evaluation pairs; sampling either
+        cell excludes them.
         """
         super().reset(seed=seed)
         options = {} if options is None else options
@@ -166,8 +177,50 @@ class RoomEnv(gym.Env):
             or np.isclose(distance, self.goal_radius, rtol=1e-12, atol=0)
         )
 
+    def task_pairs(self, count):
+        """Generate a stable prefix of unique valid ordered cell pairs.
+
+        A fresh local generator leaves episode sampling untouched. Rejection
+        sampling is capped at max(1000, 100 * count) draws, so crowded holdouts
+        or nearly impossible goal radii fail without enumerating all pairs.
+        """
+        if isinstance(count, (bool, np.bool_)) or isinstance(
+            self.holdout_seed, (bool, np.bool_)
+        ):
+            raise ValueError(
+                "holdout_seed and task count must be nonnegative integers."
+            )
+        count = operator.index(count)
+        seed = operator.index(self.holdout_seed)
+        if count < 0 or seed < 0:
+            raise ValueError(
+                "holdout_seed and task count must be nonnegative integers."
+            )
+        cells = math.prod(self.grid_shape)
+        if count > cells * (cells - 1):
+            raise ValueError("Task count exceeds the number of distinct-cell pairs.")
+        if count == 0:
+            return []
+
+        rng = np.random.default_rng(seed)
+        pairs, seen = [], set()
+        for _ in range(max(1000, 100 * count)):
+            start = rng.integers(self.grid_shape)
+            goal = rng.integers(self.grid_shape)
+            pair = (tuple(start.tolist()), tuple(goal.tolist()))
+            if pair in seen or self._at_goal(start, goal):
+                continue
+            seen.add(pair)
+            pairs.append(pair)
+            if len(pairs) == count:
+                return pairs
+        raise ValueError(
+            "Could not generate enough distinct valid task pairs within the "
+            "sampling limit; reduce the task count or goal radius."
+        )
+
     def _sample_task(self, start, goal):
-        """Sample grid positions, excluding tasks already inside the goal."""
+        """Sample valid positions outside the holdout unless both are explicit."""
         both_fixed = start is not None and goal is not None
         max_sampling_attempts = 1000
         attempts = 1 if both_fixed else max_sampling_attempts
@@ -181,11 +234,14 @@ class RoomEnv(gym.Env):
             if goal_cell is None:
                 goal_cell = self.np_random.integers(self.grid_shape)
 
-            if not self._at_goal(start_cell, goal_cell):
+            pair = (tuple(start_cell), tuple(goal_cell))
+            if not self._at_goal(start_cell, goal_cell) and (
+                both_fixed or pair not in self._held_out_tasks
+            ):
                 return start_cell, goal_cell
         raise ValueError(
-            "Could not select start/goal outside the goal radius. "
-            "Use a smaller radius or provide separated start and goal positions."
+            "Could not select an allowed start/goal pair. Use a smaller radius, "
+            "fewer held-out pairs, or provide separated explicit positions."
         )
 
     def _info(self, is_success):

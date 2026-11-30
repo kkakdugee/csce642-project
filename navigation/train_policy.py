@@ -40,6 +40,8 @@ class NavigationConfig:
     max_episode_steps: int = 100
     goal_reward: float = 1.0
     step_penalty: float = 0.01
+    holdout_seed: int = 0
+    holdout_count: int = 0
 
     def build_model(self, checkpoint: Path, agent: str) -> RecurrentPPO:
         """Build a policy and its vector environment; the caller must close it."""
@@ -55,6 +57,8 @@ class NavigationConfig:
             "max_episode_steps": self.max_episode_steps,
             "goal_reward": self.goal_reward,
             "step_penalty": self.step_penalty,
+            "holdout_seed": self.holdout_seed,
+            "holdout_count": self.holdout_count,
         }
         env = make_vec_env(
             make_agent_env,
@@ -182,6 +186,13 @@ def main():
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--n-envs", type=int, default=8)
+    parser.add_argument("--holdout-seed", type=int, default=0)
+    parser.add_argument(
+        "--holdout-count",
+        type=int,
+        default=0,
+        help="Reserve this many task pairs before training; zero for development.",
+    )
     parser.add_argument(
         "--save-every",
         type=int,
@@ -190,7 +201,12 @@ def main():
     )
     args = parser.parse_args()
 
-    config = NavigationConfig(seed=args.seed, n_envs=args.n_envs)
+    config = NavigationConfig(
+        seed=args.seed,
+        n_envs=args.n_envs,
+        holdout_seed=args.holdout_seed,
+        holdout_count=args.holdout_count,
+    )
     metrics = train(
         args.checkpoint,
         args.agent,

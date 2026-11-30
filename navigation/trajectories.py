@@ -9,6 +9,25 @@ from navigation.envs.movement import move_cell
 from navigation.place_cells import PlaceCells
 
 
+def _walk_cells(grid_shape, batch_size, sequence_length, rng):
+    """Return grid cells (batch, time + 1, dimensions), including each start."""
+    dimensions = len(grid_shape)
+    trajectory_shape = (batch_size, sequence_length + 1, dimensions)
+    grid_cells = np.empty(trajectory_shape, dtype=np.int64)
+
+    # Keep starts before actions in the random stream to preserve seeded walks.
+    grid_cells[:, 0] = rng.integers(grid_shape, size=(batch_size, dimensions))
+    actions = rng.integers(2 * dimensions, size=(batch_size, sequence_length))
+    for batch_index in range(batch_size):
+        for step_index in range(sequence_length):
+            current_cell = grid_cells[batch_index, step_index]
+            action = actions[batch_index, step_index]
+            next_cell = move_cell(current_cell, action, grid_shape)
+            grid_cells[batch_index, step_index + 1] = next_cell
+
+    return grid_cells
+
+
 def generate_batch(
     *,
     grid_shape: tuple[int, ...],
@@ -38,7 +57,8 @@ def generate_batch(
 
     step_size = float(step_size)
     largest_float32 = np.finfo(np.float32).max
-    if not 0 < step_size <= largest_float32 or np.float32(step_size) == 0:
+    step_out_of_range = not 0 < step_size <= largest_float32
+    if step_out_of_range or np.float32(step_size) == 0:
         raise ValueError(
             "step_size must be finite, positive and representable in float32."
         )
@@ -57,24 +77,14 @@ def generate_batch(
     if batch_size < 1 or sequence_length < 1:
         raise ValueError("batch_size and sequence_length must be positive integers.")
 
-    trajectory_shape = (batch_size, sequence_length + 1, dimensions)
-    grid_cells = np.empty(trajectory_shape, dtype=np.int64)
-    grid_cells[:, 0] = rng.integers(grid_shape, size=(batch_size, dimensions))
-    actions = rng.integers(2 * dimensions, size=(batch_size, sequence_length))
-
-    for batch_index in range(batch_size):
-        for step_index in range(sequence_length):
-            current_cell = grid_cells[batch_index, step_index]
-            action = actions[batch_index, step_index]
-            next_cell = move_cell(current_cell, action, grid_shape)
-            grid_cells[batch_index, step_index + 1] = next_cell
-
+    grid_cells = _walk_cells(grid_shape, batch_size, sequence_length, rng)
     positions = grid_cells * step_size
     codes = place_cells.encode(positions)
     cell_displacements = np.diff(grid_cells, axis=1)
     displacements = cell_displacements * step_size
     displacements = displacements.astype(np.float32)
 
+    # The cue precedes movement; each target follows its matching displacement.
     batch = {
         "initial_code": codes[:, 0],
         "displacements": displacements,

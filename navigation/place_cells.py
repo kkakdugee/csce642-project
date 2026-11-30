@@ -104,9 +104,9 @@ class PlaceCells:
         if positions.ndim != 2 or positions.shape[0] == 0:
             raise ValueError("positions must be a nonempty 2D candidate array.")
         candidate_activity = self.encode(positions).astype(np.float64)
-        log_candidates = np.log(
-            np.maximum(candidate_activity, np.finfo(np.float64).tiny)
-        )
+        probability_floor = np.finfo(np.float64).tiny
+        positive_candidates = np.maximum(candidate_activity, probability_floor)
+        log_candidates = np.log(positive_candidates)
 
         activity = np.asarray(activity, dtype=np.float64)
         if activity.ndim < 1 or activity.shape[-1] != self.centers.shape[0]:
@@ -118,10 +118,19 @@ class PlaceCells:
 
         vectors = activity.reshape(-1, self.centers.shape[0])
         decoded = np.empty((len(vectors), positions.shape[1]), dtype=np.float64)
-        for start in range(0, len(vectors), 512):
-            batch = vectors[start : start + 512]
+
+        # Bound the temporary (activity vectors, candidate positions) score array.
+        chunk_size = 512
+        for start in range(0, len(vectors), chunk_size):
+            stop = start + chunk_size
+            batch = vectors[start:stop]
             # Positive scaling preserves the best candidate and avoids overflow.
             batch = batch / batch.max(axis=-1, keepdims=True)
+            # Activity's entropy is constant across candidates, so minimizing KL
+            # is equivalent to maximizing this weighted log probability.
             scores = batch @ log_candidates.T
-            decoded[start : start + 512] = positions[scores.argmax(axis=-1)]
-        return decoded.reshape(*activity.shape[:-1], positions.shape[1])
+            best_candidates = scores.argmax(axis=-1)
+            decoded[start:stop] = positions[best_candidates]
+
+        output_shape = (*activity.shape[:-1], positions.shape[1])
+        return decoded.reshape(output_shape)

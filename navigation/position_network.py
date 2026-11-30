@@ -22,6 +22,8 @@ class PositionNetwork(nn.Module):
         if recurrent_type not in ("rnn", "gru"):
             raise ValueError("recurrent_type must be 'rnn' or 'gru'.")
 
+        # These attribute names are saved in checkpoints. Construction order also
+        # determines the initial weights drawn from the seeded random stream.
         self.cue_encoder = nn.Linear(n_cells, hidden_size)
         recurrent = nn.GRU if recurrent_type == "gru" else nn.RNN
         self.recurrent = recurrent(dimensions, hidden_size, batch_first=True)

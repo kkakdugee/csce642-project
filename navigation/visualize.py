@@ -13,20 +13,30 @@ import torch
 
 from navigation.simulator import Simulation
 
+# Slightly shorter than the browser's 145 ms poll interval. Multiple tabs still
+# share one simulation clock rather than each advancing the walk independently.
+TICK_INTERVAL_SECONDS = 0.14
+MAX_COMMAND_BYTES = 1024
+
 ASSETS = {
     "/": ("index.html", "text/html"),
     "/app.css": ("app.css", "text/css"),
     "/app.js": ("app.js", "text/javascript"),
     "/plots.js": ("plots.js", "text/javascript"),
+    "/heatmaps.js": ("heatmaps.js", "text/javascript"),
+    "/canvas.js": ("canvas.js", "text/javascript"),
 }
 
 
 class ViewerHandler(BaseHTTPRequestHandler):
+    """Serve viewer assets and serialize commands against one shared simulation."""
+
     def log_message(self, *args):
         # Frame requests are routine; keep the launch URL visible in the terminal.
         pass
 
     def _reply(self, status, data, content_type):
+        """Send one uncached response, tolerating a tab closing during delivery."""
         self.send_response(status)
         self.send_header("Content-Type", content_type + "; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -38,6 +48,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
             pass  # The tab closed during a frame.
 
     def _frame(self, command=None):
+        """Apply a command under the shared lock; an early tick only reads state."""
         with self.server.sim_lock:
             sim = self.server.simulation
             # Two tabs on this simulator share one walk and one playback speed.
@@ -46,8 +57,11 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 if now < self.server.next_tick:
                     command = None
                 else:
-                    self.server.next_tick = now + 0.14
-            state = sim.state() if command is None else sim.command(**command)
+                    self.server.next_tick = now + TICK_INTERVAL_SECONDS
+            if command is None:
+                state = sim.state()
+            else:
+                state = sim.command(**command)
         state["checkpoint"] = self.server.checkpoint_name
         data = json.dumps(state, allow_nan=False, separators=(",", ":")).encode()
         self._reply(200, data, "application/json")
@@ -66,15 +80,18 @@ class ViewerHandler(BaseHTTPRequestHandler):
         if self.path != "/api/command":
             self.send_error(404)
             return
+        # Accept commands from this viewer, not a page hosted on another origin.
         if self.headers.get("Origin", self.server.url) != self.server.url:
             self.send_error(403)
             return
+        # Reject forms and other non-JSON request bodies before reading them.
         if self.headers.get_content_type() != "application/json":
             self.send_error(415)
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 1024:
+            # Commands are small; reject empty or oversized bodies.
+            if not 0 < length <= MAX_COMMAND_BYTES:
                 raise ValueError("Invalid command length")
             command = json.loads(self.rfile.read(length))
             if not isinstance(command, dict) or set(command) - {"name", "value"}:

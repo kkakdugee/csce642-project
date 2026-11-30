@@ -1,88 +1,165 @@
 <!doctype html>
 <html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#162f32">
-  <title>Navigation simulator</title>
-  <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/app.css">
-  <script type="module" src="/app.js"></script>
-</head>
-<body>
-  <header class="mast">
-    <div class="mast-inner">
-      <div class="brand"><span class="grid-mark" aria-hidden="true"></span>Spatial codes</div>
-      <div class="connection" role="status"><i></i><span id="run-state">Connecting</span></div>
-    </div>
-  </header>
-  <main>
-    <div class="heading">
-      <div>
-        <h1>Navigation simulator</h1>
-        <div id="model-info" class="model-info">Loading checkpoint…</div>
-      </div>
-      <div class="transport">
-        <button id="play" class="primary" disabled>Play random walk</button>
-        <button id="new" disabled>New episode</button>
-        <button id="clear" title="Pause and start measuring again at the current position" disabled>Clear maps</button>
-      </div>
-    </div>
-    <p id="error" role="alert" hidden></p>
-    <div class="workbench">
-      <section class="arena panel">
-        <div class="panel-head"><h2>Room</h2><span id="extent" class="metadata"></span></div>
-        <div class="arena-surface">
-          <canvas id="arena" aria-label="Actual and decoded trajectories, place-cell centers and goal"></canvas>
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#162f32">
+    <title>Navigation simulator</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="/app.css">
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <header class="mast">
+      <div class="mast-inner">
+        <div class="brand">
+          <span class="grid-mark" aria-hidden="true"></span>Spatial codes
         </div>
-        <div class="path-legend"><span class="actual">Actual</span><span class="decoded">Decoded</span><span class="goal">Goal</span></div>
-        <dl class="stats">
-          <div><dt>Episode</dt><dd id="episode">–</dd></div>
-          <div><dt>Step</dt><dd id="step">–</dd></div>
-          <div><dt>Position error</dt><dd id="distance">–</dd></div>
-        </dl>
-        <div class="room-footer"><span id="room-note"></span><span id="orbit-tip" hidden>Drag to rotate</span></div>
+        <div class="connection" role="status">
+          <i></i>
+          <span id="run-state">Connecting</span>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <div class="heading">
+        <div>
+          <h1>Navigation simulator</h1>
+          <div id="model-info" class="model-info">Loading checkpoint…</div>
+        </div>
+        <div class="transport">
+          <button id="play" class="primary" disabled>Play random walk</button>
+          <button id="new" disabled>New episode</button>
+          <button
+            id="clear"
+            title="Pause and start measuring again at the current position"
+            disabled
+          >Clear maps</button>
+        </div>
+      </div>
+      <p id="error" role="alert" hidden></p>
+
+      <div class="workbench">
+        <section class="arena panel">
+          <div class="panel-head">
+            <h2>Room</h2>
+            <span id="extent" class="metadata"></span>
+          </div>
+          <div class="arena-surface">
+            <canvas
+              id="arena"
+              aria-label="Actual and decoded trajectories, place-cell centers and goal"
+            ></canvas>
+          </div>
+          <div class="path-legend">
+            <span class="actual">Actual</span>
+            <span class="decoded">Decoded</span>
+            <span class="goal">Goal</span>
+          </div>
+          <dl class="stats">
+            <div>
+              <dt>Episode</dt>
+              <dd id="episode">–</dd>
+            </div>
+            <div>
+              <dt>Step</dt>
+              <dd id="step">–</dd>
+            </div>
+            <div>
+              <dt>Position error</dt>
+              <dd id="distance">–</dd>
+            </div>
+          </dl>
+          <div class="room-footer">
+            <span id="room-note"></span>
+            <span id="orbit-tip" hidden>Drag to rotate</span>
+          </div>
+        </section>
+        <div class="maps" id="maps">
+          <p id="map-help"></p>
+        </div>
+      </div>
+
+      <details class="guide">
+        <summary>How to read the maps</summary>
+        <p>
+          The network is already trained. Press an arrow key to take one step and
+          record the response at that location. New episode starts a new trail and
+          keeps the measurements. Clear maps starts measuring again at the current
+          location.
+        </p>
+        <p>
+          Measured and Target use the same probability scale for the selected
+          place-cell output. The hidden units carry the network’s position memory.
+          Each hidden unit’s color scale spans its own activity range.
+        </p>
+        <p>
+          An autocorrelogram compares the field with a shifted copy of itself. Peaks
+          around the center show shifts where the pattern repeats.
+        </p>
+      </details>
+      <footer>
+        <div class="hints">
+          <kbd>Space</kbd> Play / pause
+          <kbd>↑ ↓ ← →</kbd> Steer
+          <span id="z-keys" hidden><kbd>PgUp / PgDn</kbd> Depth</span>
+        </div>
+        <div id="sampling"></div>
+      </footer>
+    </main>
+
+    <!-- Both activity panels use this template; app.js supplies their labels. -->
+    <template id="map-panel">
+      <section class="panel map-panel">
+        <div class="panel-head">
+          <div class="selector">
+            <button class="prev">‹</button>
+            <h2><span></span> <output></output></h2>
+            <button class="next">›</button>
+          </div>
+          <div class="map-controls">
+            <div class="segments" role="group" aria-label="Place field source">
+              <button data-source="model">Measured</button>
+              <button data-source="target">Target</button>
+            </div>
+            <button
+              class="expand"
+              type="button"
+              aria-label="Expand maps"
+              title="Expand maps"
+            >⛶</button>
+          </div>
+        </div>
+        <div class="plots">
+          <figure class="field">
+            <figcaption>Response by location</figcaption>
+            <canvas></canvas>
+            <div class="scale">
+              <span></span>
+              <i></i>
+              <span></span>
+            </div>
+            <div class="legend">
+              <span class="quantity"></span>
+              <span class="missing">Unvisited</span>
+            </div>
+          </figure>
+          <figure class="sac">
+            <figcaption>Spatial autocorrelogram</figcaption>
+            <canvas></canvas>
+            <div class="scale">
+              <span>−1</span>
+              <i></i>
+              <span>1</span>
+            </div>
+            <div class="legend">
+              Correlation <span class="missing">Insufficient data</span>
+            </div>
+          </figure>
+        </div>
+        <p class="map-note"></p>
       </section>
-      <div class="maps" id="maps">
-        <p id="map-help"></p>
-      </div>
-    </div>
-    <details class="guide">
-      <summary>How to read the maps</summary>
-      <p>The network is already trained. Press an arrow key to take one step and record the response at that location. New episode starts a new trail and keeps the measurements. Clear maps starts measuring again at the current location.</p>
-      <p>Measured and Target use the same probability scale for the selected place-cell output. The hidden units carry the network’s position memory. Each hidden unit’s color scale spans its own activity range.</p>
-      <p>An autocorrelogram compares the field with a shifted copy of itself. Peaks around the center show shifts where the pattern repeats.</p>
-    </details>
-    <footer>
-      <div class="hints"><kbd>Space</kbd> Play / pause <kbd>↑ ↓ ← →</kbd> Steer <span id="z-keys" hidden><kbd>PgUp / PgDn</kbd> Depth</span></div>
-      <div id="sampling"></div>
-    </footer>
-  </main>
-  <template id="map-panel">
-    <section class="panel map-panel">
-      <div class="panel-head">
-        <div class="selector">
-          <button class="prev">‹</button><h2><span></span> <output></output></h2><button class="next">›</button>
-        </div>
-        <div class="map-controls">
-          <div class="segments" role="group" aria-label="Place field source"><button data-source="model">Measured</button><button data-source="target">Target</button></div>
-          <button class="expand" type="button" aria-label="Expand maps" title="Expand maps">⛶</button>
-        </div>
-      </div>
-      <div class="plots">
-        <figure class="field">
-          <figcaption>Response by location</figcaption><canvas></canvas>
-          <div class="scale"><span></span><i></i><span></span></div>
-          <div class="legend"><span class="quantity"></span><span class="missing">Unvisited</span></div>
-        </figure>
-        <figure class="sac">
-          <figcaption>Spatial autocorrelogram</figcaption><canvas></canvas>
-          <div class="scale"><span>−1</span><i></i><span>1</span></div>
-          <div class="legend">Correlation <span class="missing">Insufficient data</span></div>
-        </figure>
-      </div>
-      <p class="map-note"></p>
-    </section>
-  </template>
-</body>
+    </template>
+  </body>
 </html>

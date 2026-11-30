@@ -27,36 +27,60 @@ class AgentObservation(gym.Wrapper):
         super().__init__(env)
         if agent not in AGENTS:
             raise ValueError(f"agent must be one of {AGENTS}.")
-        room = env.observation_space
-        code = spaces.Box(0, 1, (len(cells.centers),), np.float32)
-        parts = {"previous_action": room["previous_action"], "goal": code}
+        room_space = env.observation_space
+        n_cells = len(cells.centers)
+        place_code_space = spaces.Box(0, 1, (n_cells,), np.float32)
+
         if agent == "rl_only":
+            # This policy integrates displacement without a pretrained tracker.
             model = None
-            parts |= {"start_cue": code, "displacement": room["displacement"]}
+            observation_parts = {
+                "previous_action": room_space["previous_action"],
+                "goal": place_code_space,
+                "start_cue": place_code_space,
+                "displacement": room_space["displacement"],
+            }
         else:
-            model.eval().requires_grad_(False)
+            # Policy training must not update the pretrained position network.
+            model.eval()
+            model.requires_grad_(False)
             if agent == "internal":
                 hidden_size = model.recurrent.hidden_size
-                code = spaces.Box(-1, 1, (hidden_size,), np.float32)
-            parts |= {"location": code, "goal": code}
-        self.agent, self.cells, self.model = agent, cells, model
-        self.observation_space = spaces.Dict(parts)
+                feature_space = spaces.Box(-1, 1, (hidden_size,), np.float32)
+            else:
+                feature_space = place_code_space
+
+            # Current location and stored goal use the same representation.
+            observation_parts = {
+                "previous_action": room_space["previous_action"],
+                "goal": feature_space,
+                "location": feature_space,
+            }
+
+        self.agent = agent
+        self.cells = cells
+        self.model = model
+        self.observation_space = spaces.Dict(observation_parts)
 
     def _cue_state(self, cue):
         """Start tracker memory from a cue, as position-network training does."""
         return self.model.initial_state(torch.from_numpy(cue)[None])
 
     def _features(self, state):
+        """Extract this agent's location code from a single-item tracker batch."""
         if self.agent == "predicted":
             state = self.model.predict_place_cells(state)
+        # Do not let a caller mutate the tensor holding tracker memory.
         return state[0].numpy().copy()
 
     def _observation(self, room, start_cue=None):
+        """Combine the stored goal with current measurements or tracker features."""
         observation = {
             "previous_action": room["previous_action"],
             "goal": self._goal.copy(),
         }
         if self.model is None:
+            # RL-only receives the starting cue once, then zeros on later steps.
             if start_cue is None:
                 start_cue = np.zeros_like(self._goal)
             observation["start_cue"] = start_cue
@@ -67,6 +91,7 @@ class AgentObservation(gym.Wrapper):
 
     @torch.no_grad()
     def reset(self, *, seed=None, options=None):
+        """Store the goal cue, then start navigation from the location cue."""
         room, info = self.env.reset(seed=seed, options=options)
         goal_cue = self.cells.encode(info["goal"])
         start_cue = self.cells.encode(info["position"])
@@ -80,11 +105,13 @@ class AgentObservation(gym.Wrapper):
 
     @torch.no_grad()
     def step(self, action):
+        """Advance the room and update the frozen tracker from measured movement."""
         room, reward, terminated, truncated, info = self.env.step(action)
         if self.model is not None:
             move = torch.from_numpy(room["displacement"])[None]
             self._state, _ = self.model.step(move, self._state)
-        return self._observation(room), reward, terminated, truncated, info
+        observation = self._observation(room)
+        return observation, reward, terminated, truncated, info
 
 
 def make_agent_env(checkpoint: Path, agent: str, **room_settings) -> AgentObservation:

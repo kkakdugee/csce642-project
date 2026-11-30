@@ -1,12 +1,22 @@
-"""Integer grid transitions shared by navigation and future pretraining.
+"""Grid transitions and coordinates shared by navigation and pretraining.
 
 Axes are x, y, then z. Actions are +x, -x, +y, -y, +z, -z.
-The caller supplies a valid cell, action and grid shape. Conversion to physical
-coordinates belongs at the environment boundary: position = cell * step_size.
+The caller supplies a valid cell, action and grid shape. Grid indices become
+physical coordinates through position = cell * step_size.
 """
 
 import numpy as np
 from numpy.typing import NDArray
+
+
+def grid_positions(grid_shape: tuple[int, ...], step_size: float) -> NDArray:
+    """List reachable physical positions as (n_positions, dimensions).
+
+    Keep NumPy's index order: the decoder resolves ties with the first candidate.
+    """
+    dimensions = len(grid_shape)
+    grid_indices = np.indices(grid_shape).reshape(dimensions, -1).T
+    return grid_indices * step_size
 
 
 def move_cell(

@@ -1,8 +1,8 @@
 """A bounded 2D/3D room with fixed-distance axial movement.
 
-This is the simulator, not the complete agent observation wrapper. Observations
-contain displacement and previous action only. Coordinates in ``info`` are
-privileged: they support future cue encoding, supervised targets and evaluation.
+This environment exposes displacement and previous action. AgentObservation
+builds policy inputs from those measurements and the reset cues. Coordinates
+in ``info`` are privileged: they support cue encoding, targets and evaluation.
 """
 
 import operator
@@ -19,8 +19,11 @@ class RoomEnv(gym.Env):
     """Navigate on a spatial grid with whole-move boundary rejection.
 
     ``grid_shape`` counts positions per axis, including both boundaries.
-    Coordinates run from zero to ``(grid_shape - 1) * step_size``. Defaults
-    are development settings, not an experimental protocol.
+    Coordinates run from zero to ``(grid_shape - 1) * step_size``. ``goal_radius``
+    is inclusive and uses those physical units. Each move costs ``step_penalty``;
+    entering the goal adds ``goal_reward``. Success takes precedence when it
+    coincides with ``max_episode_steps``. Defaults are development settings,
+    not an experimental protocol.
     """
 
     metadata = {"render_modes": []}
@@ -35,6 +38,7 @@ class RoomEnv(gym.Env):
         step_penalty: float = 0.01,
     ):
         super().__init__()
+        # The grid determines valid cell indices and the number of action axes.
         self.grid_shape = tuple(operator.index(n) for n in grid_shape)
         dimensions = len(self.grid_shape)
         if dimensions not in (2, 3):
@@ -78,6 +82,7 @@ class RoomEnv(gym.Env):
         self.step_penalty = float(step_penalty)
 
         self.action_space = spaces.Discrete(2 * dimensions)
+        # One extra previous-action value marks reset, before any action exists.
         self.observation_space = spaces.Dict(
             {
                 "displacement": displacement_space,
@@ -90,7 +95,7 @@ class RoomEnv(gym.Env):
         """Start navigation; optional start_cell/goal_cell are integer grid indices.
 
         Reset is the cue/setup boundary. It consumes no movement, reward or
-        navigation steps. An agent wrapper will encode and store the goal first,
+        navigation steps. AgentObservation encodes and stores the goal first,
         then initialize its tracker from the returned starting position.
         """
         super().reset(seed=seed)
@@ -112,6 +117,7 @@ class RoomEnv(gym.Env):
         return observation, self._info(False)
 
     def step(self, action):
+        """Attempt one axial move, then compute goal success and episode limits."""
         if self._needs_reset:
             raise ResetNeeded(
                 "Call reset() before stepping or after an episode finishes."
@@ -127,6 +133,7 @@ class RoomEnv(gym.Env):
         self._elapsed_steps += 1
 
         terminated = self._at_goal(self._cell, self._goal_cell)
+        # Reaching the goal on the final allowed step counts as success.
         truncated = self._elapsed_steps >= self.max_episode_steps and not terminated
         self._needs_reset = terminated or truncated
 
@@ -139,6 +146,7 @@ class RoomEnv(gym.Env):
         return observation, reward, terminated, truncated, self._info(terminated)
 
     def _parse_cell(self, cell):
+        """Validate an optional integer cell supplied through reset options."""
         if cell is None:
             return None
         coordinates = [operator.index(n) for n in cell]
@@ -152,6 +160,7 @@ class RoomEnv(gym.Env):
     def _at_goal(self, cell, goal):
         """Use the same inclusive radius for task sampling and goal entry."""
         distance = np.linalg.norm((cell - goal) * self.step_size)
+        # Decimal step sizes can put a boundary point just outside the radius.
         return bool(
             distance <= self.goal_radius
             or np.isclose(distance, self.goal_radius, rtol=1e-12, atol=0)
@@ -160,8 +169,10 @@ class RoomEnv(gym.Env):
     def _sample_task(self, start, goal):
         """Sample grid positions, excluding tasks already inside the goal."""
         both_fixed = start is not None and goal is not None
-        attempts = 1 if both_fixed else 1000
+        max_sampling_attempts = 1000
+        attempts = 1 if both_fixed else max_sampling_attempts
         for _ in range(attempts):
+            # Preserve start-then-goal draw order for reproducible seeded tasks.
             start_cell = start
             if start_cell is None:
                 start_cell = self.np_random.integers(self.grid_shape)
@@ -178,6 +189,7 @@ class RoomEnv(gym.Env):
         )
 
     def _info(self, is_success):
+        """Expose physical coordinates for cues and evaluation, not policy input."""
         return {
             "position": self._cell.astype(np.float64) * self.step_size,
             "goal": self._goal_cell.astype(np.float64) * self.step_size,

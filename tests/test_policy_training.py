@@ -12,7 +12,7 @@ from sb3_contrib import RecurrentPPO
 from navigation.evaluate_policy import evaluate_archive, evaluate_episodes, evaluate_run
 from navigation.observations import AGENTS, make_agent_env
 from navigation.pretrain import PretrainingConfig, load_checkpoint, pretrain
-from navigation.train_policy import NavigationConfig, train
+from navigation.train_policy import NavigationConfig, train, validate_save_steps
 
 
 class PolicyTrainingTests(unittest.TestCase):
@@ -288,12 +288,13 @@ class PolicyTrainingTests(unittest.TestCase):
     def test_train_saves_transition_intervals_and_reconstructable_metadata(self):
         output = self.directory / "entrypoint"
         checkpoint = self.checkpoints[2]
+        config = replace(self.config, progress_reward=0.05)
         result = train(
             checkpoint,
             "internal",
             output,
             total_steps=9,
-            config=self.config,
+            config=config,
             save_every=3,
         )
         self.assertEqual(result["requested_steps"], 9)
@@ -304,6 +305,12 @@ class PolicyTrainingTests(unittest.TestCase):
         self.assertGreater(result["tracker_parameters"], 0)
         self.assertGreater(result["training_seconds"], 0)
         self.assertGreater(result["steps_per_second"], 0)
+        self.assertEqual(json.loads((output / "training.json").read_text()), result)
+        progress = [
+            json.loads(line)
+            for line in (output / "progress.json").read_text().splitlines()
+        ]
+        self.assertEqual([row["time/total_timesteps"] for row in progress], [8, 16])
         self.assertEqual(
             {path.name for path in output.glob("*.zip")},
             {"policy.zip", *(f"policy_{step}_steps.zip" for step in (4, 8, 12, 16))},
@@ -323,6 +330,7 @@ class PolicyTrainingTests(unittest.TestCase):
                 "step_penalty": self.config.step_penalty,
                 "holdout_seed": self.config.holdout_seed,
                 "holdout_count": self.config.holdout_count,
+                "progress_reward": config.progress_reward,
             },
         )
         restored_env = make_agent_env(**final.navigation)
@@ -364,6 +372,124 @@ class PolicyTrainingTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             evaluate_run(output, evaluation_path, split="held_out", count=2, seed=5)
         self.assertEqual(evaluation_path.read_bytes(), saved_results)
+
+    def test_train_saves_irregular_rollout_checkpoints_before_updates(self):
+        output = self.directory / "scheduled"
+        result = train(
+            self.checkpoints[2],
+            "internal",
+            output,
+            total_steps=32,
+            config=self.config,
+            save_every=2,
+            save_steps=[8, 24, 32],
+        )
+        self.assertEqual(result["steps"], 32)
+        self.assertEqual(
+            {path.name for path in output.glob("*.zip")},
+            {
+                "policy.zip",
+                "policy_8_steps.zip",
+                "policy_24_steps.zip",
+                "policy_32_steps.zip",
+            },
+        )
+        evaluation = evaluate_run(
+            output, output / "evaluation.json", split="held_out", count=2, seed=5
+        )
+        self.assertEqual(
+            [
+                (row["num_timesteps"], row["_n_updates"])
+                for row in evaluation["checkpoints"]
+            ],
+            [(8, 0), (24, 2), (32, 3), (32, 4)],
+        )
+
+    def test_train_rejects_invalid_checkpoint_schedules_before_starting(self):
+        invalid = [
+            ([], 32),
+            ([0, 8], 32),
+            ([-8, 8], 32),
+            ([8, 8], 32),
+            ([16, 8], 32),
+            ([4, 8], 32),
+            ([8, 40], 32),
+            ([8.0], 32),
+            ([True], 32),
+            (["8"], 32),
+            ([8], 0),
+            ([8], 31),
+            ([8], 32.0),
+        ]
+        output = self.directory / "invalid-schedule"
+        with patch.object(NavigationConfig, "build_model") as build_model:
+            for save_steps, total_steps in invalid:
+                with (
+                    self.subTest(save_steps=save_steps, total_steps=total_steps),
+                    self.assertRaises(ValueError),
+                ):
+                    train(
+                        self.checkpoints[2],
+                        "internal",
+                        output,
+                        total_steps=total_steps,
+                        config=self.config,
+                        save_steps=save_steps,
+                    )
+            build_model.assert_not_called()
+        self.assertFalse(output.exists())
+        self.assertEqual(validate_save_steps([8, 24], 32, 8), (8, 24))
+        for rollout in (0, -8, 8.0, True):
+            with self.subTest(rollout=rollout), self.assertRaises(ValueError):
+                validate_save_steps([8], 32, rollout)
+
+    def test_train_preserves_logs_from_an_interrupted_run(self):
+        output = self.directory / "interrupted"
+        output.mkdir()
+        progress = output / "progress.json"
+        progress.write_text('{"time/total_timesteps": 8}\n')
+        with self.assertRaises(FileExistsError):
+            train(
+                self.checkpoints[2],
+                "internal",
+                output,
+                total_steps=8,
+                config=self.config,
+            )
+        self.assertEqual(progress.read_text(), '{"time/total_timesteps": 8}\n')
+
+    def test_coordinate_control_trains_reloads_and_uses_development_pairs(self):
+        output = self.directory / "coordinates"
+        metrics = train(
+            self.checkpoints[3],
+            "coordinates",
+            output,
+            total_steps=8,
+            config=self.config,
+            save_every=8,
+        )
+        self.assertEqual(metrics["tracker_parameters"], 0)
+        model = RecurrentPPO.load(output / "policy.zip", device="cpu")
+        self.assertEqual(model.navigation["agent"], "coordinates")
+        env = make_agent_env(**model.navigation)
+        self.addCleanup(env.close)
+        offset = self.config.holdout_count
+        tasks = env.unwrapped.task_pairs(offset + 2)[offset:]
+        expected = evaluate_episodes(model, env, tasks, seed=23)
+        evaluation = evaluate_run(
+            output,
+            output / "evaluation-development.json",
+            split="development",
+            count=2,
+            seed=23,
+        )
+        self.assertEqual(
+            evaluation["checkpoints"][-1]["episodes"], expected["episodes"]
+        )
+        self.assertEqual(evaluation["settings"]["holdout_count"], offset)
+        self.assertEqual(
+            evaluation["settings"]["holdout_seed"], self.config.holdout_seed
+        )
 
 
 if __name__ == "__main__":

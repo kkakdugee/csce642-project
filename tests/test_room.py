@@ -83,6 +83,46 @@ class RoomEnvTests(unittest.TestCase):
                 result[:] = 3
                 np.testing.assert_array_equal(cell, [0, 0])
 
+    def test_progress_reward_changes_only_rewards_in_cell_units(self):
+        # Toward, away, blocked, goal entry, and timeout at the study's step size.
+        cases = (
+            (3, 100, 0.04, False, False),
+            (0, 100, -0.06, False, False),
+            (5, 100, -0.01, False, False),
+            (1, 100, 1.04, True, False),
+            (3, 1, 0.04, False, True),
+        )
+        for action, horizon, reward, terminated, truncated in cases:
+            with self.subTest(action=action, horizon=horizon):
+                settings = dict(
+                    grid_shape=(25, 25, 25),
+                    step_size=1 / 6,
+                    max_episode_steps=horizon,
+                    holdout_seed=642,
+                    holdout_count=5,
+                )
+                baseline = RoomEnv(**settings)
+                diagnostic = RoomEnv(**settings, progress_reward=0.05)
+                self.assertEqual(baseline.task_pairs(8), diagnostic.task_pairs(8))
+                options = {"start_cell": [2, 1, 0], "goal_cell": [0, 0, 0]}
+                baseline.reset(seed=19, options=options)
+                diagnostic.reset(seed=19, options=options)
+                original = baseline.step(action)
+                shaped = diagnostic.step(action)
+                self.assertAlmostEqual(shaped[1], reward)
+                self.assertEqual(shaped[2:4], (terminated, truncated))
+                self.assertEqual(original[2:4], shaped[2:4])
+                for index in (0, 4):
+                    self.assertEqual(original[index].keys(), shaped[index].keys())
+                    for name in original[index]:
+                        np.testing.assert_array_equal(
+                            original[index][name], shaped[index][name]
+                        )
+                _, left = baseline.reset()
+                _, right = diagnostic.reset()
+                np.testing.assert_array_equal(left["position"], right["position"])
+                np.testing.assert_array_equal(left["goal"], right["goal"])
+
     def test_success_on_last_step_takes_precedence_over_timeout(self):
         env = RoomEnv(
             grid_shape=(3, 3), max_episode_steps=2, goal_reward=2.0, step_penalty=0.1
@@ -311,6 +351,9 @@ class RoomEnvTests(unittest.TestCase):
             {"goal_reward": np.inf},
             {"step_penalty": -0.1},
             {"step_penalty": np.nan},
+            {"progress_reward": -0.1},
+            {"progress_reward": np.inf},
+            {"progress_reward": np.nan},
             {"max_episode_steps": 0},
             {"max_episode_steps": 1.5},
             {"max_episode_steps": True},

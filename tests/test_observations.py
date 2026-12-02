@@ -2,6 +2,7 @@ import copy
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -184,6 +185,43 @@ class AgentObservationTests(unittest.TestCase):
         room = RoomEnv(grid_shape=config.grid_shape, step_size=config.step_size)
         with self.assertRaises(ValueError):
             AgentObservation(room, "oracle", cells)
+
+    def test_coordinate_control_matches_room_without_using_tracker_or_cells(self):
+        _, _, config = load_checkpoint(self.paths[3])
+        settings = {"max_episode_steps": len(walk(3))}
+        room = RoomEnv(
+            grid_shape=config.grid_shape, step_size=config.step_size, **settings
+        )
+        self.addCleanup(room.close)
+        # Only geometry is available: any encoder/tracker use would fail.
+        with patch(
+            "navigation.observations.load_checkpoint", return_value=(None, None, config)
+        ):
+            env = make_agent_env(self.paths[3], "coordinates", **settings)
+        self.addCleanup(env.close)
+        self.assertIsNone(env.model)
+        self.assertNotIn("coordinates", AGENTS)
+        for options in (task(3), task(3, start=(3, 3, 3), goal=(0, 0, 0))):
+            observation, info = env.reset(options=options)
+            measured, expected_info = room.reset(options=options)
+            for action in (None, *walk(3)):
+                if action is not None:
+                    observation, *outcome, info = env.step(action)
+                    measured, *expected_outcome, expected_info = room.step(action)
+                    self.assertEqual(outcome, expected_outcome)
+                self.assertTrue(env.observation_space.contains(observation))
+                self.assertEqual(
+                    set(observation), {"location", "goal", "previous_action"}
+                )
+                self.assertEqual(
+                    observation["previous_action"], measured["previous_action"]
+                )
+                for key, source in (("location", "position"), ("goal", "goal")):
+                    np.testing.assert_array_equal(
+                        observation[key], expected_info[source].astype(np.float32)
+                    )
+                    observation[key].fill(9)
+                    info[source].fill(9)
 
 
 if __name__ == "__main__":

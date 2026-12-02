@@ -1,4 +1,4 @@
-"""Goal memory and policy observations for the three navigation agents."""
+"""Policy observations for the three study agents and a coordinate diagnostic."""
 
 from pathlib import Path
 
@@ -114,10 +114,44 @@ class AgentObservation(gym.Wrapper):
         return observation, reward, terminated, truncated, info
 
 
-def make_agent_env(checkpoint: Path, agent: str, **room_settings) -> AgentObservation:
+class CoordinateObservation(gym.Wrapper):
+    """Diagnostic only: expose true coordinates without place cells or a tracker."""
+
+    def __init__(self, env):
+        super().__init__(env)
+        self.model = None
+        bounds = ((np.asarray(env.grid_shape) - 1) * env.step_size).astype(np.float32)
+        coordinates = spaces.Box(np.zeros_like(bounds), bounds, dtype=np.float32)
+        self.observation_space = spaces.Dict(
+            {
+                "location": coordinates,
+                "goal": coordinates,
+                "previous_action": env.observation_space["previous_action"],
+            }
+        )
+
+    def _observation(self, room, info):
+        return {
+            "location": info["position"].astype(np.float32),
+            "goal": info["goal"].astype(np.float32),
+            "previous_action": room["previous_action"],
+        }
+
+    def reset(self, *, seed=None, options=None):
+        room, info = self.env.reset(seed=seed, options=options)
+        return self._observation(room, info), info
+
+    def step(self, action):
+        room, reward, terminated, truncated, info = self.env.step(action)
+        return self._observation(room, info), reward, terminated, truncated, info
+
+
+def make_agent_env(checkpoint: Path, agent: str, **room_settings) -> gym.Wrapper:
     """Build the checkpoint's room and wrap it for one agent condition."""
     model, cells, config = load_checkpoint(checkpoint)
     env = RoomEnv(
         grid_shape=config.grid_shape, step_size=config.step_size, **room_settings
     )
+    if agent == "coordinates":
+        return CoordinateObservation(env)
     return AgentObservation(env, agent, cells, model)

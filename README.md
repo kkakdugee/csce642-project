@@ -1,9 +1,5 @@
 # 2D and 3D Navigation
 
-<<<<<<< Updated upstream
-This project compares three navigation agents in 2D and 3D. Two use learned
-position representations; the RL-only baseline learns from cues and movement.
-=======
 Aaron Kim and Renjie Li. Course project for CSCE 642: Deep Reinforcement Learning.
 
 [Banino et al. (2018)](https://doi.org/10.1038/s41586-018-0102-6) trained a
@@ -23,7 +19,7 @@ In the navigation task the agent is shown a random goal, placed at a random
 start, and has 100 steps to get there. It never sees its coordinates. Each step
 costs 0.01, a step toward the goal earns 0.05 (a step away loses it), and
 reaching the goal earns 1. We train three agents with recurrent PPO
-([diagram](reports/main-progress005/agents.png)):
+([diagram](figures/agents.png)):
 
 - Internal activity (`internal`): the policy reads the hidden state of the
   position network.
@@ -60,7 +56,6 @@ Paths on the same five held-out pairs after 8,192 training steps in 2D and
 ![Paths in the 2D room](figures/paths-2d.png)
 
 ![Paths in the 3D room](figures/paths-3d.png)
->>>>>>> Stashed changes
 
 ## Setup
 

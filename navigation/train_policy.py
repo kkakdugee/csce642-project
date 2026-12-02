@@ -6,6 +6,7 @@ supplied; later learning-speed differences may include effects of input scale.
 
 import argparse
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
@@ -14,6 +15,7 @@ import torch
 from sb3_contrib import RecurrentPPO
 from stable_baselines3.common.callbacks import CheckpointCallback
 from stable_baselines3.common.env_util import make_vec_env
+from stable_baselines3.common.logger import configure
 
 from navigation.observations import AGENTS, make_agent_env
 
@@ -42,6 +44,7 @@ class NavigationConfig:
     step_penalty: float = 0.01
     holdout_seed: int = 0
     holdout_count: int = 0
+    progress_reward: float = 0.0
 
     def build_model(self, checkpoint: Path, agent: str) -> RecurrentPPO:
         """Build a policy and its vector environment; the caller must close it."""
@@ -59,6 +62,7 @@ class NavigationConfig:
             "step_penalty": self.step_penalty,
             "holdout_seed": self.holdout_seed,
             "holdout_count": self.holdout_count,
+            "progress_reward": self.progress_reward,
         }
         env = make_vec_env(
             make_agent_env,
@@ -105,6 +109,35 @@ class NavigationConfig:
         return model
 
 
+def validate_save_steps(
+    save_steps: Sequence[int], total_steps: int, rollout: int
+) -> tuple[int, ...]:
+    """Validate an explicit checkpoint schedule against a whole-rollout budget."""
+    if type(rollout) is not int or rollout < 1:
+        raise ValueError("rollout must be a positive integer.")
+    if type(total_steps) is not int or total_steps < 1 or total_steps % rollout:
+        raise ValueError("total_steps must be a positive whole number of rollouts.")
+    steps = tuple(save_steps)
+    if not steps or any(type(step) is not int or step < 1 for step in steps):
+        raise ValueError("save_steps must contain positive integers.")
+    if steps != tuple(sorted(set(steps))):
+        raise ValueError("save_steps must be sorted and unique.")
+    if any(step % rollout or step > total_steps for step in steps):
+        raise ValueError("save_steps must be whole rollouts within total_steps.")
+    return steps
+
+
+class _ScheduledCheckpointCallback(CheckpointCallback):
+    def __init__(self, save_steps: Sequence[int], output: Path):
+        super().__init__(save_freq=1, save_path=str(output), name_prefix="policy")
+        self.save_steps = frozenset(save_steps)
+
+    def _on_step(self) -> bool:
+        if self.num_timesteps in self.save_steps:
+            return super()._on_step()
+        return True
+
+
 def train(
     checkpoint: Path,
     agent: str,
@@ -113,32 +146,46 @@ def train(
     total_steps: int,
     config: NavigationConfig,
     save_every: int = 100_000,
+    save_steps: Sequence[int] | None = None,
 ) -> dict:
     """Train, save the final policy, report actual work, and close the environment.
 
     PPO completes whole rollouts of n_envs * n_steps transitions. The requested
     budget is therefore a lower bound; the returned step count is the actual one.
+    Explicit save_steps override save_every and require a whole-rollout budget.
     """
-    if total_steps < 1 or save_every < 1:
+    if total_steps < 1 or (save_steps is None and save_every < 1):
         raise ValueError("total_steps and save_every must be positive.")
+    if save_steps is not None:
+        save_steps = validate_save_steps(
+            save_steps, total_steps, config.n_envs * config.n_steps
+        )
 
     output = Path(output)
-    if any(output.glob("policy*.zip")):
+    if any(output.glob("policy*.zip")) or any(
+        (output / name).exists() for name in ("progress.json", "training.json")
+    ):
         raise FileExistsError(
-            f"{output} already contains policy files; choose a new directory."
+            f"{output} already contains training files; choose a new directory."
         )
     output.mkdir(parents=True, exist_ok=True)
     model = config.build_model(checkpoint, agent)
     env = model.get_env()
+    logger = None
     try:
-        # Callbacks count vector steps, each containing n_envs transitions.
-        # Round up so a checkpoint never precedes its requested interval.
-        save_frequency = (save_every + config.n_envs - 1) // config.n_envs
-        callback = CheckpointCallback(
-            save_freq=save_frequency,
-            save_path=str(output),
-            name_prefix="policy",
-        )
+        logger = configure(str(output), ["json"])
+        model.set_logger(logger)
+        if save_steps is None:
+            # Callbacks count vector steps, each containing n_envs transitions.
+            # Round up so a checkpoint never precedes its requested interval.
+            save_frequency = (save_every + config.n_envs - 1) // config.n_envs
+            callback = CheckpointCallback(
+                save_freq=save_frequency,
+                save_path=str(output),
+                name_prefix="policy",
+            )
+        else:
+            callback = _ScheduledCheckpointCallback(save_steps, output)
         started = perf_counter()
         model.learn(total_timesteps=total_steps, callback=callback)
         training_seconds = perf_counter() - started
@@ -159,7 +206,7 @@ def train(
                 parameter.numel() for parameter in tracker.parameters()
             )
 
-        return {
+        metrics = {
             "agent": agent,
             "dimensions": len(env.get_attr("grid_shape")[0]),
             "requested_steps": total_steps,
@@ -172,14 +219,20 @@ def train(
             "torch_threads": torch.get_num_threads(),
             "device": "cpu",
         }
+        with (output / "training.json").open("x", encoding="utf-8") as stream:
+            json.dump(metrics, stream, indent=2)
+            stream.write("\n")
+        return metrics
     finally:
+        if logger is not None:
+            logger.close()
         env.close()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
-    parser.add_argument("--agent", choices=AGENTS, required=True)
+    parser.add_argument("--agent", choices=(*AGENTS, "coordinates"), required=True)
     parser.add_argument("--output", type=Path, required=True, help="Policy directory.")
     parser.add_argument(
         "--steps", type=int, required=True, help="Transitions; rounded up to a rollout."
@@ -187,6 +240,12 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--n-envs", type=int, default=8)
     parser.add_argument("--holdout-seed", type=int, default=0)
+    parser.add_argument(
+        "--progress-reward",
+        type=float,
+        default=0.0,
+        help="Diagnostic reward per Manhattan cell gained toward the goal.",
+    )
     parser.add_argument(
         "--holdout-count",
         type=int,
@@ -199,6 +258,12 @@ def main():
         default=100_000,
         help="Checkpoint interval in transitions, rounded up to a vector step.",
     )
+    parser.add_argument(
+        "--save-steps",
+        type=int,
+        nargs="+",
+        help="Explicit rollout-aligned checkpoint steps; overrides --save-every.",
+    )
     args = parser.parse_args()
 
     config = NavigationConfig(
@@ -206,6 +271,7 @@ def main():
         n_envs=args.n_envs,
         holdout_seed=args.holdout_seed,
         holdout_count=args.holdout_count,
+        progress_reward=args.progress_reward,
     )
     metrics = train(
         args.checkpoint,
@@ -214,6 +280,7 @@ def main():
         total_steps=args.steps,
         config=config,
         save_every=args.save_every,
+        save_steps=args.save_steps,
     )
     print(json.dumps(metrics, indent=2))
 

@@ -39,6 +39,7 @@ class RoomEnv(gym.Env):
         step_penalty: float = 0.01,
         holdout_seed: int = 0,
         holdout_count: int = 0,
+        progress_reward: float = 0.0,
     ):
         super().__init__()
         # The grid determines valid cell indices and the number of action axes.
@@ -78,11 +79,14 @@ class RoomEnv(gym.Env):
             raise ValueError("max_episode_steps must be a positive integer.")
         if not 0 < goal_reward < np.inf:
             raise ValueError("goal_reward must be finite and positive.")
-        if not 0 <= step_penalty < np.inf:
-            raise ValueError("step_penalty must be finite and nonnegative.")
+        if not (0 <= step_penalty < np.inf and 0 <= progress_reward < np.inf):
+            raise ValueError(
+                "step_penalty and progress_reward must be finite and nonnegative."
+            )
         self.goal_radius = float(goal_radius)
         self.goal_reward = float(goal_reward)
         self.step_penalty = float(step_penalty)
+        self.progress_reward = float(progress_reward)
         self.holdout_seed = holdout_seed
         self.holdout_count = holdout_count
         self._held_out_tasks = set(self.task_pairs(holdout_count))
@@ -137,6 +141,12 @@ class RoomEnv(gym.Env):
             raise ValueError(f"Invalid action: {action!r}")
         action = int(action)
         next_cell = move_cell(self._cell, action, self.grid_shape)
+        # Diagnostic reward in cell units, including the goal-entry move.
+        # This changes the training objective; it is not policy-invariant shaping.
+        progress = (
+            np.abs(self._cell - self._goal_cell).sum()
+            - np.abs(next_cell - self._goal_cell).sum()
+        )
         cell_displacement = next_cell - self._cell
         displacement = cell_displacement * self.step_size
         displacement = displacement.astype(np.float32)
@@ -151,7 +161,7 @@ class RoomEnv(gym.Env):
         goal_bonus = 0.0
         if terminated:
             goal_bonus = self.goal_reward
-        reward = goal_bonus - self.step_penalty
+        reward = goal_bonus - self.step_penalty + self.progress_reward * int(progress)
 
         observation = {"displacement": displacement, "previous_action": action}
         return observation, reward, terminated, truncated, self._info(terminated)

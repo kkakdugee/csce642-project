@@ -5,12 +5,18 @@ from pathlib import Path
 
 import numpy as np
 
+from navigation.envs.room import RoomEnv
 from navigation.evaluate_policy import evaluate_run
 from navigation.figures import (
+    TASK_EXAMPLES,
+    TASK_GOAL_RADIUS,
+    TASK_POSITIONS,
+    TASK_SPACING,
     activity_maps,
     draw_activity,
     draw_diagram,
     draw_paths,
+    draw_task,
     replay_paths,
 )
 from navigation.observations import AGENTS
@@ -123,14 +129,39 @@ class FigureTests(unittest.TestCase):
             activity = self.figures / f"activity-{dimensions}d.png"
             draw_activity(tracker, activity, batches=20)
             outputs.extend((paths, activity))
-        diagram = self.figures / "agents.png"
-        draw_diagram(diagram)
-        outputs.append(diagram)
+        diagrams = {"agents": draw_diagram, "task": draw_task}
+        for name, draw in diagrams.items():
+            preview = self.figures / f"{name}.png"
+            draw(preview)
+            outputs.append(preview)
 
         for output in outputs:
             self.assertEqual(output.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
-        with self.assertRaises(FileExistsError):
-            draw_diagram(diagram)
+
+        # The report's copy of each diagram is a PDF of the same drawing.
+        for name, draw in diagrams.items():
+            vector = self.figures / f"{name}.pdf"
+            draw(vector)
+            self.assertEqual(vector.read_bytes()[:5], b"%PDF-")
+            for existing in (vector, vector.with_suffix(".png")):
+                with self.assertRaises(FileExistsError):
+                    draw(existing)
+
+    def test_task_figure_examples_are_tasks_the_study_rooms_accept(self):
+        for dimensions, example in TASK_EXAMPLES.items():
+            room = RoomEnv(
+                grid_shape=(TASK_POSITIONS,) * dimensions,
+                step_size=TASK_SPACING,
+                goal_radius=TASK_GOAL_RADIUS,
+            )
+            # reset() refuses a cell outside the room and a start that is
+            # already inside the goal region.
+            cells = {"start_cell": example["start"], "goal_cell": example["goal"]}
+            _, info = room.reset(options=cells)
+            start = np.array(example["start"]) * TASK_SPACING
+            goal = np.array(example["goal"]) * TASK_SPACING
+            np.testing.assert_allclose(info["position"], start)
+            np.testing.assert_allclose(info["goal"], goal)
 
 
 if __name__ == "__main__":

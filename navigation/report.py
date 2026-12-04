@@ -6,8 +6,10 @@ import math
 from pathlib import Path
 from statistics import mean, stdev
 
+from matplotlib import rc_context
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
+from matplotlib.ticker import PercentFormatter
 
 from navigation.observations import AGENTS
 from navigation.train_policy import validate_save_steps
@@ -20,6 +22,9 @@ AGENT_LABELS = {
     "predicted": "Predicted place cells",
     "rl_only": "RL only",
 }
+# Print figures also give each agent a marker shape, so the curves can be told
+# apart without colour.
+AGENT_MARKERS = {"internal": "o", "predicted": "s", "rl_only": "^"}
 ROOM_SETTINGS = (
     "goal_radius",
     "max_episode_steps",
@@ -361,72 +366,120 @@ def _threshold_crossings(runs, repetitions, threshold):
     }
 
 
-def _plot_dimension(summary, dimensions, path):
-    """Draw individual runs and repetition means with sample-SD error bars."""
-    figure = Figure(figsize=(10, 4.5), layout="constrained")
-    FigureCanvasAgg(figure)
-    axes = figure.subplots(1, 2)
-    for axis, metric, ylabel in zip(
-        axes, METRICS, ("Success rate", "Mean steps per episode")
-    ):
-        for agent in AGENTS:
-            individual = [
-                run
-                for run in summary["runs"]
-                if run["dimensions"] == dimensions and run["agent"] == agent
-            ]
-            for run in individual:
-                rows = run["checkpoints"]
-                axis.plot(
-                    [row["num_timesteps"] for row in rows],
-                    [row[metric] for row in rows],
-                    color=AGENT_COLORS[agent],
-                    linewidth=0.8,
-                    alpha=0.3,
-                    marker=".",
+def _plot_dimension(summary, dimensions, path, *, paper=False):
+    """Draw all runs and their means; PDFs and paper PNGs use the print style.
+
+    Standalone reports include sample-SD error bars and explanatory text.
+    Paper figures show spread through the run lines and leave prose to captions.
+    """
+    is_pdf = path.suffix.lower() == ".pdf"
+    paper = paper or is_pdf
+    style = {
+        "font.family": "STIXGeneral",
+        "font.size": 10,
+        "mathtext.fontset": "cm",
+        "axes.linewidth": 0.6,
+        "pdf.fonttype": 42,
+    }
+    # The print axes end exactly at the bounds of both measures, so a curve
+    # that reaches a bound lies on the frame. It is drawn over the frame and
+    # is not clipped at the axes edge.
+    over_frame = {"clip_on": False, "zorder": 3} if paper else {}
+    with rc_context(style if paper else {}):
+        size = (5.5, 2.55) if paper else (10, 4.5)
+        figure = Figure(figsize=size, layout="constrained")
+        FigureCanvasAgg(figure)
+        axes = figure.subplots(1, 2)
+        for axis, metric, ylabel in zip(
+            axes, METRICS, ("Success rate", "Mean steps per episode")
+        ):
+            for agent in AGENTS:
+                individual = [
+                    run
+                    for run in summary["runs"]
+                    if run["dimensions"] == dimensions and run["agent"] == agent
+                ]
+                for run in individual:
+                    rows = run["checkpoints"]
+                    axis.plot(
+                        [row["num_timesteps"] for row in rows],
+                        [row[metric] for row in rows],
+                        color=AGENT_COLORS[agent],
+                        linewidth=0.6 if paper else 0.8,
+                        alpha=0.45 if paper else 0.3,
+                        marker="" if paper else ".",
+                        **over_frame,
+                    )
+                rows = [
+                    row
+                    for row in summary["curves"]
+                    if row["dimensions"] == dimensions and row["agent"] == agent
+                ]
+                steps = [row["num_timesteps"] for row in rows]
+                averages = [row[metric]["mean"] for row in rows]
+                # Print figures and single repetitions get no error bars;
+                # errorbar then draws only the mean line.
+                deviations = (
+                    [row[metric]["sample_sd"] for row in rows]
+                    if len(individual) > 1 and not paper
+                    else None
                 )
-            rows = [
-                row
-                for row in summary["curves"]
-                if row["dimensions"] == dimensions and row["agent"] == agent
-            ]
-            steps = [row["num_timesteps"] for row in rows]
-            averages = [row[metric]["mean"] for row in rows]
-            deviations = (
-                [row[metric]["sample_sd"] for row in rows]
-                if len(individual) > 1
-                else None
+                axis.errorbar(
+                    steps,
+                    averages,
+                    yerr=deviations,
+                    color=AGENT_COLORS[agent],
+                    label=AGENT_LABELS[agent],
+                    linewidth=1.6 if paper else 2,
+                    marker=AGENT_MARKERS[agent] if paper else "o",
+                    markersize=3.5 if paper else 3,
+                    markevery=max(1, len(steps) // 8) if paper else 1,
+                    capsize=3,
+                    **over_frame,
+                )
+            axis.set(
+                xlabel="Training steps",
+                ylabel=ylabel,
+                xscale="log" if summary["kind"] == "main" else "linear",
             )
-            axis.errorbar(
-                steps,
-                averages,
-                yerr=deviations,
-                color=AGENT_COLORS[agent],
-                label=AGENT_LABELS[agent],
-                linewidth=2,
-                marker="o",
-                markersize=3,
-                capsize=3,
+            axis.grid(alpha=0.2)
+        if paper:
+            # Success is stored as a fraction and labelled in percent.
+            axes[0].set_ylabel("Success rate (%)")
+            axes[0].yaxis.set_major_formatter(
+                PercentFormatter(xmax=1, decimals=0, symbol=None)
             )
-        axis.set(
-            xlabel="Training steps",
-            ylabel=ylabel,
-            xscale="log" if summary["kind"] == "main" else "linear",
-        )
-        axis.grid(alpha=0.2)
-    lower, upper = axes[0].get_ylim()
-    axes[0].set_ylim(min(0, lower), max(1, upper))
-    axes[1].set_ylim(bottom=min(0, axes[1].get_ylim()[0]))
-    axes[0].legend(fontsize=8)
-    figure.suptitle(f"{dimensions}D")
-    figure.supxlabel(
-        "Thin lines: individual repetitions; thick lines: mean; error bars: sample SD"
-        if len(summary["repetitions"]) > 1
-        else "One repetition; sample SD unavailable.",
-        fontsize=8,
-    )
-    with path.open("xb") as stream:
-        figure.savefig(stream, format="png", dpi=160)
+            # A dashed line behind the curves marks the 90% success level.
+            axes[0].axhline(0.9, color="0.4", linewidth=0.5, linestyle="--", zorder=1)
+            # Both rooms share the same exact range in each panel.
+            axes[0].set_ylim(0, 1)
+            axes[1].set_ylim(0, 100)
+            handles, labels = axes[0].get_legend_handles_labels()
+            figure.legend(
+                handles,
+                labels,
+                loc="outside lower center",
+                ncols=3,
+                fontsize=9.5,
+                frameon=False,
+            )
+        else:
+            figure.suptitle(f"{dimensions}D")
+            lower, upper = axes[0].get_ylim()
+            axes[0].set_ylim(min(0, lower), max(1, upper))
+            axes[1].set_ylim(bottom=min(0, axes[1].get_ylim()[0]))
+            axes[0].legend(fontsize=8)
+            figure.supxlabel(
+                "Thin lines: individual repetitions; thick lines: mean; "
+                "error bars: sample SD"
+                if len(summary["repetitions"]) > 1
+                else "One repetition; sample SD unavailable.",
+                fontsize=8,
+            )
+        with path.open("xb") as stream:
+            figure.savefig(
+                stream, format="pdf" if is_pdf else "png", dpi=300 if paper else 160
+            )
 
 
 def build_report(root: Path, output: Path) -> dict:
